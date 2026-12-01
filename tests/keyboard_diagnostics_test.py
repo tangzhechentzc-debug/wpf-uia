@@ -62,8 +62,8 @@ def remaining_identities(identities, seconds=2):
         time.sleep(0.05)
 
 
-def tool_payload(client, name, **arguments):
-    response = client.request("tools/call", {"name": name, "arguments": arguments}, timeout=20)
+def tool_payload(client, tool_name, **arguments):
+    response = client.request("tools/call", {"name": tool_name, "arguments": arguments}, timeout=20)
     if "error" in response:
         raise AssertionError(response["error"])
     result = response["result"]

@@ -23,14 +23,15 @@ if (args.Contains("--uia-worker"))
                 keyboard = new KeyboardOperation(envelope.GetProperty("operationId").GetString()!,
                     envelope.GetProperty("deadlineTick").GetInt64());
             var result = session.Execute(method, arguments, keyboard);
-            Console.WriteLine(JsonSerializer.Serialize(new { ok = true, elapsedMs = clock.Elapsed.TotalMilliseconds, result }));
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = true, elapsedMs = clock.Elapsed.TotalMilliseconds, result, scope = session.Scope }));
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"{ex.GetType().Name}: {ex.StackTrace}");
             var response = new { ok = false, elapsedMs = clock.Elapsed.TotalMilliseconds,
                 error = ex.GetType().Name + ": " + ex.Message, processId = session.ProcessId,
-                startedByServer = session.StartedByServer, stability = (ex as TreeTransitionException)?.Stability };
+                startedByServer = session.StartedByServer, stability = (ex as TreeTransitionException)?.Stability,
+                reason = (ex as WindowScopeException)?.Reason, scope = session.Scope, grid = session.GridDiagnostics };
             if (keyboard == null) Console.WriteLine(JsonSerializer.Serialize(response));
             else
             {
@@ -44,7 +45,7 @@ if (args.Contains("--uia-worker"))
                     _ => "focus_check_exception"
                 };
                 Console.WriteLine(JsonSerializer.Serialize(new { response.ok, response.elapsedMs, response.error,
-                    response.processId, response.startedByServer, response.stability, keyboard = keyboard.Report() }));
+                    response.processId, response.startedByServer, response.stability, response.reason, response.scope, keyboard = keyboard.Report() }));
             }
         }
     }

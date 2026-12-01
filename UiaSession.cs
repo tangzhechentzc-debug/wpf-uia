@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -5,8 +6,8 @@ using System.Text;
 using System.Text.Json;
 using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
-using FlaUI.Core.Conditions;
 using FlaUI.Core.Definitions;
+using FlaUI.Core.Tools;
 using ElementNotAvailableException = FlaUI.Core.Exceptions.ElementNotAvailableException;
 using FlaUI.UIA3;
 using FlaUI.UIA3.Converters;
@@ -24,17 +25,27 @@ public sealed partial class UiaSession : IDisposable
     public int? ProcessId => process?.Id;
     public bool StartedByServer { get; private set; }
 
-    internal object Execute(string method, JsonElement args, KeyboardOperation? keyboard) => method switch
+    internal object Execute(string method, JsonElement args, KeyboardOperation? keyboard)
     {
-        "launch_or_attach" => Launch(Text(args, "exePath"), Text(args, "args"), Text(args, "processName")),
-        "get_ui_tree" => Tree(args.GetProperty("maxDepth").GetInt32(), args.GetProperty("interactiveOnly").GetBoolean()),
-        "get_element_state" => State(Find(args)!),
-        "click_element" => Click(Find(args)!),
-        "set_text" => SetText(args, keyboard),
-        "wait_for_element" => Wait(args, args.GetProperty("timeoutMs").GetInt32()),
-        "wait_for_window" => WaitForWindow(Text(args, "title"), args.GetProperty("timeoutMs").GetInt32()),
-        _ => throw new ArgumentException("Unknown tool: " + method)
-    };
+        scope = null;
+        gridReceipt = null;
+        if (Flag(args, "includeOwnedPopups") && !RequestedWindow(args).HasValue)
+            throw new ArgumentException("includeOwnedPopups requires an explicit windowHandle.");
+        return method switch
+        {
+            "launch_or_attach" => Launch(Text(args, "exePath"), Text(args, "args"), Text(args, "processName")),
+            "get_ui_tree" => Tree(args, args.GetProperty("maxDepth").GetInt32(), args.GetProperty("interactiveOnly").GetBoolean()),
+            "get_element_state" => ReadElementState(args),
+            "click_element" => Click(args),
+            "set_text" => SetText(args, keyboard),
+            "grid_cell" => GridCell(args),
+            "read_grid_column" => ReadGridColumn(args),
+            "activate_window" => ActivateWindow(args),
+            "wait_for_element" => Wait(args, args.GetProperty("timeoutMs").GetInt32()),
+            "wait_for_window" => WaitForWindow(Text(args, "title"), args.GetProperty("timeoutMs").GetInt32()),
+            _ => throw new ArgumentException("Unknown tool: " + method)
+        };
+    }
 
     private object Launch(string? exePath, string? args, string? processName)
     {
@@ -81,14 +92,19 @@ public sealed partial class UiaSession : IDisposable
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
         }
+        popupExpansion = null;
         CheckArchitecture(process);
         var timer = Stopwatch.StartNew();
         while (timer.ElapsedMilliseconds < 25000)
         {
             if (process.HasExited) throw new InvalidOperationException($"Process {process.Id} exited ({process.ExitCode}). Check startup logs or an x86 relaunch; attach to the actual executable.");
-            var window = ActiveWindow(false);
-            if (window != null) return new { processId = process.Id, startedByServer = StartedByServer,
-                architecture = Environment.Is64BitProcess ? "x64" : "x86", window = WindowInfo(window) };
+            try
+            {
+                var window = ResolveWindow(null, required: false);
+                if (window != null) return new { processId = process.Id, startedByServer = StartedByServer,
+                    architecture = Environment.Is64BitProcess ? "x64" : "x86", window = WindowInfo(window.Element) };
+            }
+            catch (Exception ex) when (WindowProbeTimedOut(ex) || WindowElementUnavailable(ex)) { }
             Thread.Sleep(100);
         }
         throw new TimeoutException($"Process {process.Id} has no visible window after 25000 ms.");
@@ -102,44 +118,9 @@ public sealed partial class UiaSession : IDisposable
             throw new InvalidOperationException($"Architecture mismatch: target is {(target64 ? "x64" : "x86")}; MCP is {(Environment.Is64BitProcess ? "x64" : "x86")}. Build with -r win-{(target64 ? "x64" : "x86")} and register that executable.");
     }
 
-    private AutomationElement? ActiveWindow(bool required = true, bool probeTreeRoot = false) =>
-        ActiveWindow(out _, required, probeTreeRoot);
-
-    private AutomationElement? ActiveWindow(out bool modal, bool required = true, bool probeTreeRoot = false)
-    {
-        modal = false;
-        if (process == null || process.HasExited) throw new InvalidOperationException("No live attachment. Call launch_or_attach first.");
-        CheckArchitecture(process);
-        var handles = new List<IntPtr>();
-        EnumWindows((handle, _) =>
-        {
-            GetWindowThreadProcessId(handle, out var pid);
-            if (pid == process.Id && IsWindowVisible(handle)) handles.Add(handle);
-            return true;
-        }, IntPtr.Zero);
-        var foreground = GetForegroundWindow();
-        // Prefer an owned modal over its disabled owner, even when another app has focus.
-        foreach (var handle in handles.OrderByDescending(h => h == foreground))
-        {
-            if (!IsWindowEnabled(handle)) continue;
-            var element = WindowFromHandle(handle, probeTreeRoot);
-            if (element.Patterns.Window.TryGetPattern(out var pattern) && pattern.IsModal.ValueOrDefault && element.IsEnabled)
-            {
-                modal = true;
-                return element;
-            }
-        }
-        var chosen = handles.FirstOrDefault(h => h == foreground && IsWindowEnabled(h));
-        if (chosen == IntPtr.Zero) chosen = handles.FirstOrDefault(h => IsWindowEnabled(h) && GetWindow(h, 4) != IntPtr.Zero);
-        if (chosen == IntPtr.Zero) chosen = handles.FirstOrDefault(IsWindowEnabled);
-        if (chosen != IntPtr.Zero) return WindowFromHandle(chosen, probeTreeRoot);
-        if (required) throw new InvalidOperationException("No enabled visible window for the attached process.");
-        return null;
-    }
-
     private AutomationElement WindowFromHandle(IntPtr handle, bool probeTreeRoot)
     {
-        if (!probeTreeRoot) return automation.FromHandle(handle);
+        if (!probeTreeRoot) return FromNativeHandle(handle);
 
         var connectionTimeout = automation.ConnectionTimeout;
         var transactionTimeout = automation.TransactionTimeout;
@@ -148,9 +129,9 @@ public sealed partial class UiaSession : IDisposable
         {
             automation.ConnectionTimeout = probeTimeout;
             automation.TransactionTimeout = probeTimeout;
-            return automation.FromHandle(handle);
+            return FromNativeHandle(handle);
         }
-        catch (TimeoutException ex)
+        catch (Exception ex) when (WindowProbeTimedOut(ex))
         {
             throw new TreeRootTimeoutException(ex);
         }
@@ -161,6 +142,14 @@ public sealed partial class UiaSession : IDisposable
         }
     }
 
+    // FlaUI's generic COM wrapper substitutes GetLastWin32Error for unknown HRESULTs.
+    // Preserve the original HRESULT when a native window provider is still starting.
+    private AutomationElement FromNativeHandle(IntPtr handle)
+    {
+        try { return automation.WrapNativeElement(automation.NativeAutomation.ElementFromHandle(handle)); }
+        catch (COMException ex) when (Com.ConvertException(ex, out var mapped)) { throw mapped; }
+    }
+
     private static object WindowInfo(AutomationElement element) => new
     {
         handle = element.Properties.NativeWindowHandle.ValueOrDefault.ToInt64(),
@@ -168,12 +157,23 @@ public sealed partial class UiaSession : IDisposable
         automationId = element.Properties.AutomationId.ValueOrDefault
     };
 
-    private object Tree(int maxDepth, bool interactiveOnly)
+    private const int NativeTimeout = unchecked((int)0x800705B4);
+    private const int UiaTimeout = unchecked((int)Com.UIA_E_TIMEOUT);
+
+    private static bool WindowProbeTimedOut(Exception ex) =>
+        ex is TimeoutException or TreeRootTimeoutException or Win32Exception { NativeErrorCode: 1460 or NativeTimeout } ||
+        ex.HResult is NativeTimeout or UiaTimeout;
+
+    private static bool WindowElementUnavailable(Exception ex) => ex is ElementNotAvailableException or
+        COMException { ErrorCode: unchecked((int)0x80040201) };
+
+    private object Tree(JsonElement args, int maxDepth, bool interactiveOnly)
     {
         if (maxDepth is < 1 or > 12) throw new ArgumentOutOfRangeException(nameof(maxDepth), "Expected 1-12.");
+        bool raw = RawView(args);
+        bool subtree = HasLocator(args);
         const int retryWindowMs = 1200;
         const int rootTimeoutRetryWindowMs = 5000;
-        const int uiaElementNotAvailable = unchecked((int)0x80040201);
         int attempts = 0, noEnabledWindow = 0, elementUnavailable = 0, rootTimeouts = 0;
         int waitBudgetMs = retryWindowMs;
         Stopwatch? recovery = null;
@@ -183,25 +183,33 @@ public sealed partial class UiaSession : IDisposable
             attempts++;
             try
             {
-                AutomationElement? root;
+                WindowRoot? root;
                 var phase = Stopwatch.GetTimestamp();
-                try { root = ActiveWindow(required: false, probeTreeRoot: true); }
+                try { root = OperationRoot(args, required: false, probeTreeRoot: true); }
                 finally { timing.rootResolveMs += Stopwatch.GetElapsedTime(phase).TotalMilliseconds; }
                 if (root != null)
                 {
+                    scope!.view = raw ? "Raw" : "Control";
                     phase = Stopwatch.GetTimestamp();
-                    try { return ReadTree(root, maxDepth, interactiveOnly, new { attempts, noEnabledWindow, elementUnavailable, rootTimeouts }, timing); }
+                    try
+                    {
+                        var matched = root;
+                        var start = subtree ? FindInRoots(args, root, out matched, out _, includeOffscreen: true, controlOnly: !raw)! : root.Element;
+                        scope.anchorElement = subtree ? DescribeElement(start) : null;
+                        scope.matchedRoot = matched.Native.Describe();
+                        return ReadTree(args, root, matched, start, raw, subtree, maxDepth, interactiveOnly,
+                            new { attempts, noEnabledWindow, elementUnavailable, rootTimeouts }, timing);
+                    }
                     finally { timing.readMs += Stopwatch.GetElapsedTime(phase).TotalMilliseconds; }
                 }
                 noEnabledWindow++;
             }
-            catch (TreeRootTimeoutException)
+            catch (Exception ex) when (WindowProbeTimedOut(ex))
             {
                 rootTimeouts++;
                 waitBudgetMs = rootTimeoutRetryWindowMs;
             }
-            catch (Exception ex) when (ex is ElementNotAvailableException ||
-                                       ex is COMException { ErrorCode: uiaElementNotAvailable })
+            catch (Exception ex) when (WindowElementUnavailable(ex))
             {
                 elementUnavailable++;
             }
@@ -224,16 +232,21 @@ public sealed partial class UiaSession : IDisposable
             throw new ElementNotAvailableException();
     }
 
-    private object ReadTree(AutomationElement root, int maxDepth, bool interactiveOnly, object stability, TreeTiming timing)
+    private object ReadTree(JsonElement args, WindowRoot root, WindowRoot matched, AutomationElement start,
+        bool raw, bool subtree, int maxDepth, bool interactiveOnly, object stability, TreeTiming timing)
     {
-        var handle = root.Properties.NativeWindowHandle.ValueOrDefault;
+        var handle = matched.Native.Handle;
+        var window = WindowInfo(root.Element);
         CheckTreeWindow(handle);
+        bool detailed = raw || subtree;
+        bool pinned = RequestedWindow(args).HasValue;
         var cache = new CacheRequest { TreeScope = TreeScope.Element, AutomationElementMode = AutomationElementMode.Full };
         var props = automation.PropertyLibrary;
         cache.Add(props.Element.AutomationId);
         cache.Add(props.Element.NativeWindowHandle);
         cache.Add(props.Element.Name);
         cache.Add(props.Element.ControlType);
+        if (detailed) cache.Add(props.Element.ClassName);
         cache.Add(props.Element.IsEnabled);
         cache.Add(props.Element.IsOffscreen);
         cache.Add(props.Element.IsPassword);
@@ -247,26 +260,25 @@ public sealed partial class UiaSession : IDisposable
         cache.Add(available.IsSelectionItemPatternAvailable);
         cache.Add(available.IsExpandCollapsePatternAvailable);
         cache.Add(available.IsGridPatternAvailable);
-        using var cached = cache.Activate();
         var phase = Stopwatch.GetTimestamp();
-        try { root = WindowFromHandle(handle, probeTreeRoot: true); }
-        finally { timing.rootCacheMs += Stopwatch.GetElapsedTime(phase).TotalMilliseconds; }
-        var window = WindowInfo(root);
         var nodes = new List<object>();
         var queue = new Queue<(AutomationElement Element, int Depth)>();
-        queue.Enqueue((root, 0));
+        var nativeCache = cache.ToNative(automation);
+        try { queue.Enqueue((automation.WrapNativeElement(start.ToNative().BuildUpdatedCache(nativeCache)), 0)); }
+        finally { timing.rootCacheMs += Stopwatch.GetElapsedTime(phase).TotalMilliseconds; }
+        using var cached = cache.Activate();
         var timer = Stopwatch.StartNew();
         int visited = 0, size = 0;
         bool truncated = false;
-        var walker = ((UIA3TreeWalker)automation.TreeWalkerFactory.GetControlViewWalker()).NativeTreeWalker;
-        // FlaUI recreates the native cache configuration on every walker call.
-        // This traversal uses an immutable request, so reuse it within this read only.
-        var nativeCache = cache.ToNative(automation);
+        var walker = ((UIA3TreeWalker)(raw ? automation.TreeWalkerFactory.GetRawViewWalker() :
+            automation.TreeWalkerFactory.GetControlViewWalker())).NativeTreeWalker;
         while (queue.Count > 0)
         {
             if (nodes.Count >= 120 || visited >= 600 || timer.ElapsedMilliseconds >= 5000) { truncated = true; break; }
             var (element, depth) = queue.Dequeue();
             visited++;
+            var native = element.Properties.NativeWindowHandle.ValueOrDefault;
+            if (pinned && native != IntPtr.Zero && GetAncestor(native, RootWindow) != handle) continue;
             phase = Stopwatch.GetTimestamp();
             var type = element.ControlType;
             var meaningful = type is not (ControlType.Pane or ControlType.Group or ControlType.Custom or ControlType.Text or ControlType.Image or ControlType.Separator);
@@ -277,10 +289,18 @@ public sealed partial class UiaSession : IDisposable
                     CachedPatternAvailable(element, available.IsExpandCollapsePatternAvailable) ||
                     CachedPatternAvailable(element, available.IsValuePatternAvailable) ||
                     CachedPatternAvailable(element, available.IsGridPatternAvailable);
-            if (!element.Properties.IsOffscreen.ValueOrDefault && (!interactiveOnly || meaningful ||
+            var offscreen = element.Properties.IsOffscreen.ValueOrDefault;
+            if ((!offscreen || detailed && !interactiveOnly) && (!interactiveOnly || meaningful ||
                 !string.IsNullOrEmpty(element.Properties.AutomationId.ValueOrDefault)))
             {
-                var node = Snapshot(element, scalarCache: true);
+                var node = detailed ? new
+                {
+                    AutomationId = Clip(element.Properties.AutomationId.ValueOrDefault, 120),
+                    Name = element.Properties.IsPassword.ValueOrDefault ? "[redacted]" : Clip(element.Properties.Name.ValueOrDefault, 160),
+                    ClassName = Clip(element.Properties.ClassName.ValueOrDefault, 120),
+                    ControlType = type.ToString(), IsEnabled = element.Properties.IsEnabled.ValueOrDefault,
+                    IsOffscreen = offscreen, Depth = depth, Patterns = element.GetSupportedPatternsDirect().Select(p => p.Name).ToArray()
+                } : Snapshot(element, scalarCache: true);
                 int bytes = JsonSerializer.Serialize(node).Length;
                 if (size + bytes > 16000) { truncated = true; break; }
                 size += bytes;
@@ -302,14 +322,15 @@ public sealed partial class UiaSession : IDisposable
             }
             finally { timing.navigateMs += Stopwatch.GetElapsedTime(phase).TotalMilliseconds; }
         }
+        ValidateActionRoot(args, root, matched);
         CheckTreeWindow(handle);
-        return new { window, nodes, visited, truncated, maxDepth, stability, timing };
+        return new { window, nodes, visited, truncated, maxDepth, stability, timing, scope = Scope };
     }
 
-    private static object Snapshot(AutomationElement element, bool scalarCache = false) => new
+    private static object Snapshot(AutomationElement element, bool scalarCache = false, bool fullName = false) => new
     {
         AutomationId = Clip(element.Properties.AutomationId.ValueOrDefault, 120),
-        Name = element.Properties.IsPassword.ValueOrDefault ? "[redacted]" : Clip(element.Properties.Name.ValueOrDefault, 160),
+        Name = element.Properties.IsPassword.ValueOrDefault ? "[redacted]" : Clip(element.Properties.Name.ValueOrDefault, fullName ? 32767 : 160),
         ControlType = element.ControlType.ToString(), IsEnabled = element.Properties.IsEnabled.ValueOrDefault,
         Value = Value(element, scalarCache)
     };
@@ -333,30 +354,6 @@ public sealed partial class UiaSession : IDisposable
         if (element.Patterns.Value.TryGetPattern(out var value)) return Clip(value.Value.Value, 160);
         if (element.Patterns.RangeValue.TryGetPattern(out var range)) return range.Value.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return null;
-    }
-
-    private AutomationElement? Find(JsonElement args, bool optional = false) => Find(args, out _, out _, optional);
-
-    private AutomationElement? Find(JsonElement args, out AutomationElement root, out bool modal, bool optional = false)
-    {
-        string? id = Text(args, "automationId"), name = Text(args, "name"), typeName = Text(args, "controlType");
-        if (string.IsNullOrWhiteSpace(id) && string.IsNullOrWhiteSpace(name))
-            throw new ArgumentException("Supply AutomationId or exact Name; unqualified actions are forbidden.");
-        var conditions = new List<ConditionBase>();
-        var cf = automation.ConditionFactory;
-        if (!string.IsNullOrWhiteSpace(id)) conditions.Add(cf.ByAutomationId(id));
-        if (!string.IsNullOrWhiteSpace(name)) conditions.Add(cf.ByName(name));
-        if (!string.IsNullOrWhiteSpace(typeName))
-        {
-            if (!Enum.TryParse<ControlType>(typeName, true, out var type) || !Enum.IsDefined(type)) throw new ArgumentException("Invalid ControlType: " + typeName);
-            conditions.Add(cf.ByControlType(type));
-        }
-        var condition = conditions.Aggregate((left, right) => left.And(right));
-        root = ActiveWindow(out modal)!;
-        var matches = root.FindAll(TreeScope.Subtree, condition).Where(e => !e.IsOffscreen).Take(2).ToArray();
-        if (matches.Length > 1) throw new InvalidOperationException("Ambiguous locator. Add a unique AutomationId, exact Name or ControlType; no action was performed.");
-        if (matches.Length == 0 && !optional) throw new InvalidOperationException("Element not found in active window (a modal may have changed the scope).");
-        return matches.FirstOrDefault();
     }
 
     private object WaitForWindow(string? title, int timeoutMs)
@@ -406,33 +403,41 @@ public sealed partial class UiaSession : IDisposable
     {
         if (timeoutMs is < 1 or > 30000) throw new ArgumentOutOfRangeException(nameof(timeoutMs), "Expected 1-30000.");
         var timer = Stopwatch.StartNew();
+        int transientFailures = 0;
         do
         {
-            var element = Find(args, true);
-            if (element != null && element.IsEnabled) return Snapshot(element);
+            try
+            {
+                var root = OperationRoot(args, probeTreeRoot: true)!;
+                var element = FindInRoots(args, root, out var matched, out var within, optional: true);
+                if (element != null && element.IsEnabled)
+                {
+                    var state = Snapshot(element);
+                    ValidateActionRoot(args, root, matched);
+                    ValidateWithin(element, within);
+                    return state;
+                }
+            }
+            catch (Exception ex) when (WindowProbeTimedOut(ex) || WindowElementUnavailable(ex))
+            {
+                transientFailures++;
+            }
             var remaining = timeoutMs - (int)timer.ElapsedMilliseconds;
             if (remaining > 0) Thread.Sleep(Math.Min(100, remaining));
         } while (timer.ElapsedMilliseconds < timeoutMs);
-        throw new TimeoutException($"Element absent or disabled after {timeoutMs} ms (AutomationId={Text(args, "automationId")}, Name={Text(args, "name")}).");
+        throw new TimeoutException($"Element absent or disabled after {timeoutMs} ms ({transientFailures} transient UIA failures).");
     }
 
-    private object Click(AutomationElement element)
+    private object ReadElementState(JsonElement args)
     {
-        if (!element.IsEnabled) throw new InvalidOperationException("Element is disabled.");
-        string used;
-        if (element.Patterns.Invoke.TryGetPattern(out var invoke)) { invoke.Invoke(); used = "Invoke"; }
-        else if (element.Patterns.Toggle.TryGetPattern(out var toggle)) { toggle.Toggle(); used = "Toggle"; }
-        else if (element.Patterns.SelectionItem.TryGetPattern(out var selection)) { selection.Select(); used = "SelectionItem"; }
-        else if (element.Patterns.ExpandCollapse.TryGetPattern(out var expand))
-        {
-            if (expand.ExpandCollapseState.Value == ExpandCollapseState.Expanded) expand.Collapse(); else expand.Expand();
-            used = "ExpandCollapse";
-        }
-        else throw new NotSupportedException("No actionable UIA pattern. Add an AutomationPeer; coordinate fallback is disabled by the repository's no-global-mouse requirement.");
-        return new { pattern = used, actionCompleted = true };
+        var element = Find(args, out var root, out var matched, out var within)!;
+        var state = State(element, Scope);
+        ValidateActionRoot(args, root, matched);
+        ValidateWithin(element, within);
+        return state;
     }
 
-    private static object State(AutomationElement element)
+    private static object State(AutomationElement element, object? scope)
     {
         string? toggle = element.Patterns.Toggle.TryGetPattern(out var t) ? t.ToggleState.Value.ToString() : null;
         bool? selected = element.Patterns.SelectionItem.TryGetPattern(out var s) ? s.IsSelected.Value : null;
@@ -449,8 +454,11 @@ public sealed partial class UiaSession : IDisposable
                 }
             gridState = new { rows, columns, cells, truncated = rows > 10 || columns > 8 };
         }
-        return new { element = Snapshot(element), toggleState = toggle, isSelected = selected,
-            patterns = element.GetSupportedPatterns().Select(p => p.Name).ToArray(), grid = gridState };
+        return new { element = Snapshot(element, fullName: true), toggleState = toggle, isSelected = selected,
+            patterns = element.GetSupportedPatterns().Select(p => p.Name).ToArray(), grid = gridState, scope,
+            className = element.Properties.ClassName.ValueOrDefault, isOffscreen = element.IsOffscreen,
+            expandCollapseState = element.Patterns.ExpandCollapse.TryGetPattern(out var expand) ? expand.ExpandCollapseState.ValueOrDefault.ToString() : null,
+            legacyState = element.Patterns.LegacyIAccessible.TryGetPattern(out var legacy) ? legacy.State.ValueOrDefault.ToString() : null };
     }
 
     private static string? Text(JsonElement args, string name) => args.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
@@ -467,7 +475,7 @@ public sealed partial class UiaSession : IDisposable
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool IsWow64Process(IntPtr process, out bool wow64);
 
-    private sealed class TreeRootTimeoutException(TimeoutException innerException)
+    private sealed class TreeRootTimeoutException(Exception innerException)
         : Exception("UIA timed out opening a candidate tree root.", innerException);
 
     private sealed class TreeTiming

@@ -19,6 +19,21 @@ public static class Program
             app.Run(new KeyboardDiagnosticsFixture(args[1], args[0] == "--keyboard-blocker"));
             return;
         }
+        if (args.Length == 1 && args[0] is "--window-fixture" or "--window-fixture-foreign")
+        {
+            app.Run(new WindowScopeFixture(args[0] == "--window-fixture-foreign"));
+            return;
+        }
+        if (args.Length == 1 && args[0] == "--grid-cell-fixture")
+        {
+            app.Run(new GridCellFixture());
+            return;
+        }
+        if (args.Length == 1 && args[0] == "--grid-toggle-fixture")
+        {
+            app.Run(new GridToggleFixture());
+            return;
+        }
         app.Run(new FixtureWindow());
     }
 }

@@ -73,12 +73,16 @@ public sealed partial class UiaSession
     private object SetText(JsonElement args, KeyboardOperation? keyboard)
     {
         if (keyboard != null) keyboard.TargetPid = ProcessId;
-        var element = Find(args, out var root, out var modal)!;
+        var element = Find(args, out var window, out var matched, out var within)!;
+        var root = window.Element;
+        var modal = window.Modal;
         if (!element.IsEnabled) throw new InvalidOperationException("Element is disabled.");
         if (!element.Patterns.Value.TryGetPattern(out var value) || value.IsReadOnly.Value)
             throw new NotSupportedException("Element has no writable ValuePattern. Add an AutomationPeer/IValueProvider.");
         if (keyboard == null)
         {
+            ValidateActionRoot(args, window, matched);
+            ValidateWithin(element, within);
             value.SetValue(Text(args, "text") ?? "");
             return new { pattern = "Value", enterSent = false, state = Snapshot(element) };
         }
@@ -96,6 +100,7 @@ public sealed partial class UiaSession
         if (!WaitForKeyboardFocus(keyboard, root, element, hwnd, modal, foregroundOnly: true))
             ThrowIfFocusBlocked(keyboard, "focus_wait_timeout");
         keyboard.Phase = "set_focus";
+        ValidateWithin(element, within);
         keyboard.ThrowIfExpired();
         element.FrameworkAutomationElement.SetFocus();
         keyboard.Phase = "before_write";
@@ -103,6 +108,8 @@ public sealed partial class UiaSession
         ThrowIfFocusBlocked(keyboard);
         keyboard.ThrowIfExpired();
 
+        ValidateActionRoot(args, window, matched);
+        ValidateWithin(element, within);
         keyboard.Phase = "write_value";
         keyboard.TextWriteStatus = "unknown";
         value.SetValue(Text(args, "text") ?? "");
@@ -111,6 +118,7 @@ public sealed partial class UiaSession
         keyboard.Phase = "before_send";
         var settled = WaitForKeyboardFocus(keyboard, root, element, hwnd, modal, foregroundOnly: false);
         keyboard.Phase = "final_check";
+        ValidateWithin(element, within);
         keyboard.ThrowIfExpired();
         CheckKeyboardFocus(keyboard, root, element, hwnd, modal, foregroundOnly: false);
         ThrowIfFocusBlocked(keyboard, settled ? null : "focus_wait_timeout");
